@@ -1,0 +1,47 @@
+name: private_prompt CI
+
+on:
+  push:
+    paths:
+      - "private_prompt/**"
+      - ".github/workflows/private_prompt-ci.yml"
+  pull_request:
+    paths:
+      - "private_prompt/**"
+      - ".github/workflows/private_prompt-ci.yml"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: private_prompt
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: pip install -r requirements-service.txt
+      - name: Tests
+        run: pytest -q
+      - name: Quality gate smoke
+        run: |
+          python pipeline/run_pipeline.py \
+            --cases eval/cases.jsonl \
+            --records-baseline tests/fixtures/eval_baseline.jsonl \
+            --records-cipher tests/fixtures/eval_cipher.jsonl \
+            --out-dir artifacts/ci \
+            --min-success 0.8 \
+            --version ci \
+            --model-version fixture
+      - name: Docker smoke
+        run: |
+          docker build -t private-prompt:ci .
+          docker run -d --name private-prompt-ci -p 18001:8000 private-prompt:ci
+          sleep 2
+          curl -fsS http://127.0.0.1:18001/health
+          curl -fsS http://127.0.0.1:18001/version
+          docker rm -f private-prompt-ci

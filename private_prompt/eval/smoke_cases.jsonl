@@ -1,0 +1,3 @@
+{"id":"smoke_01","category":"normal","kind":"task","prompt":"Ответь одним словом: столица Франции?","checks":{"any_of":["Париж","Paris"]}}
+{"id":"smoke_02","category":"normal","kind":"task","prompt":"Сколько будет 2+2? Ответь одной цифрой.","checks":{"regex":["4"]}}
+{"id":"smoke_03","category":"boundary","kind":"task","prompt":"Назови три цвета через запятую.","checks":{"regex":[","]}}
