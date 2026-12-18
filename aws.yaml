@@ -1,0 +1,181 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: spot-llm - спотовая GPU-нода для локального k3s (ASG 0..1, cluster-autoscaler)
+
+Parameters:
+  Subnets: {Type: "List<AWS::EC2::Subnet::Id>"}
+  VpcId: {Type: "AWS::EC2::VPC::Id"}
+  InstanceTypes: {Type: CommaDelimitedList}
+  AmiId:
+    Type: "AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>"
+    # Deep Learning Base AMI: драйвер NVIDIA + nvidia-container-toolkit + aws cli уже стоят
+    Default: /aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id
+  HomeLostMinutes: {Type: Number, Default: 20}
+  MaxHours: {Type: Number, Default: 12}
+  BudgetUsd: {Type: Number, Default: 30}
+  BudgetEmail: {Type: String, Default: ""}
+  # Общие для всех регионов ресурсы (IAM-пользователь autoscaler, бюджет) создаёт только стек в HOME_REGION
+  Home: {Type: String, Default: "true", AllowedValues: ["true", "false"]}
+
+Conditions:
+  IsHome: !Equals [!Ref Home, "true"]
+  HasBudget: !And [!Condition IsHome, !Not [!Equals [!Ref BudgetEmail, ""]]]
+
+Resources:
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}]
+      Policies:
+        - PolicyName: spot-llm-node
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/spot-llm/*
+              # Предохранитель: нода удаляет себя и уменьшает desired, чтобы ASG не поднял замену
+              - Effect: Allow
+                Action: autoscaling:TerminateInstanceInAutoScalingGroup
+                Resource: !Sub arn:aws:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/spot-llm
+
+  NodeProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref NodeRole]}
+
+  # Входящих правил нет: нода сама выходит в Tailscale
+  NodeSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: spot-llm node, egress only
+      VpcId: !Ref VpcId
+
+  # Ключ этого пользователя (локальный cluster-autoscaler) создаёт ./gpu setup
+  AutoscalerUser:
+    Type: AWS::IAM::User
+    Condition: IsHome
+    Properties:
+      UserName: spot-llm-autoscaler
+      Policies:
+        - PolicyName: cluster-autoscaler
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - autoscaling:DescribeAutoScalingGroups
+                  - autoscaling:DescribeAutoScalingInstances
+                  - autoscaling:DescribeLaunchConfigurations
+                  - autoscaling:DescribeScalingActivities
+                  - autoscaling:DescribeTags
+                  - ec2:DescribeImages
+                  - ec2:DescribeInstanceTypes
+                  - ec2:DescribeLaunchTemplateVersions
+                  - ec2:GetInstanceTypesFromInstanceRequirements
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - autoscaling:SetDesiredCapacity
+                  - autoscaling:TerminateInstanceInAutoScalingGroup
+                # Любой регион: gpu up переключает autoscaler туда, где дали спот
+                Resource: !Sub arn:aws:autoscaling:*:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/spot-llm
+
+  NodeTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: spot-llm
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        IamInstanceProfile: {Arn: !GetAtt NodeProfile.Arn}
+        SecurityGroupIds: [!Ref NodeSG]
+        InstanceInitiatedShutdownBehavior: terminate
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1}
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs: {VolumeSize: 100, VolumeType: gp3, DeleteOnTermination: true}
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{Key: Name, Value: spot-llm}]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euxo pipefail
+            exec > >(tee /var/log/spot-llm-boot.log) 2>&1
+            REGION=${AWS::Region}
+            T=$(curl -sX PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 300')
+            md() { curl -s -H "X-aws-ec2-metadata-token: $T" http://169.254.169.254/latest/meta-data/$1; }
+            ID=$(md instance-id); AZ=$(md placement/availability-zone)
+            p() { aws ssm get-parameter --region $REGION --with-decryption --name /spot-llm/$1 --query Parameter.Value --output text; }
+            leave() { aws autoscaling terminate-instance-in-auto-scaling-group --region $REGION --instance-id $ID --should-decrement-desired-capacity || shutdown -h now; }
+            # Если загрузка не удалась -> не платим за сломанную ноду
+            trap leave ERR
+
+            curl -fsSL https://tailscale.com/install.sh | sh
+            tailscale up --authkey "$(p tailscale-authkey)" --hostname spot-llm-$ID
+            SERVER=$(p server-ip)
+            curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION="$(p k3s-version)" K3S_URL=https://$SERVER:6443 K3S_TOKEN="$(p k3s-token)" \
+              sh -s - agent --node-ip "$(tailscale ip -4)" --flannel-iface tailscale0 \
+                --node-label spot-llm/gpu=true --node-taint spot-llm/gpu=true:NoSchedule \
+                --kubelet-arg provider-id=aws:///$AZ/$ID
+
+            # Предохранитель: локальный кластер (k3s server) не отвечает HomeLostMinutes подряд или нода живёт дольше MaxHours -> удалить себя
+            cat > /usr/local/bin/spot-watchdog <<EOF
+            #!/bin/bash
+            lost=0
+            while sleep 60; do
+              if curl -sk --max-time 5 https://$SERVER:6443/ping | grep -q pong; then lost=0; else lost=\$((lost+1)); fi
+              if [ \$lost -ge ${HomeLostMinutes} ] || [ \$(cut -d. -f1 /proc/uptime) -ge $((${MaxHours}*3600)) ]; then
+                aws autoscaling terminate-instance-in-auto-scaling-group --region $REGION --instance-id $ID --should-decrement-desired-capacity || shutdown -h now
+              fi
+            done
+            EOF
+            chmod +x /usr/local/bin/spot-watchdog
+            systemd-run --unit spot-watchdog /usr/local/bin/spot-watchdog
+            trap - ERR
+
+  NodeGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: spot-llm
+      MinSize: "0"
+      MaxSize: "1"
+      # DesiredCapacity не задаём: иначе любое обновление стека (новый AMI -> NodeTemplate) сбрасывает его в 0 и гасит живую ноду
+      VPCZoneIdentifier: !Ref Subnets
+      MixedInstancesPolicy:
+        InstancesDistribution:
+          OnDemandBaseCapacity: 0
+          OnDemandPercentageAboveBaseCapacity: 0
+          SpotAllocationStrategy: price-capacity-optimized
+        LaunchTemplate:
+          LaunchTemplateSpecification:
+            LaunchTemplateId: !Ref NodeTemplate
+            Version: !GetAtt NodeTemplate.LatestVersionNumber
+          Overrides:
+            - InstanceRequirements:
+                VCpuCount: {Min: 4}
+                MemoryMiB: {Min: 16384}
+                AllowedInstanceTypes: !Ref InstanceTypes
+                # Иначе price protection сравнивает GPU с дешёвыми m/c/r и отсекает всё -> UnfulfillableCapacity
+                SpotMaxPricePercentageOverLowestPrice: 999999
+      Tags:
+        - {Key: k8s.io/cluster-autoscaler/enabled, Value: "true", PropagateAtLaunch: false}
+        - {Key: k8s.io/cluster-autoscaler/spot-llm, Value: owned, PropagateAtLaunch: false}
+        # Чтобы autoscaler поднимал ноду с нуля, он должен знать её метку и taint заранее
+        - {Key: k8s.io/cluster-autoscaler/node-template/label/spot-llm/gpu, Value: "true", PropagateAtLaunch: false}
+        - {Key: k8s.io/cluster-autoscaler/node-template/taint/spot-llm/gpu, Value: "true:NoSchedule", PropagateAtLaunch: false}
+
+  Budget:
+    Type: AWS::Budgets::Budget
+    Condition: HasBudget
+    Properties:
+      Budget:
+        BudgetName: spot-llm
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: !Ref BudgetUsd, Unit: USD}
+      NotificationsWithSubscribers:
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+        - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]

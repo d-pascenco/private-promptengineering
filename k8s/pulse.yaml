@@ -1,0 +1,125 @@
+# Pulse (github.com/HubbaBubbaPrepod/pulse-*): панель на локальном хосте + агент на спот-ноде + модуль llama
+# (pulse/llama-module.json: слоты, очередь, ток/с). Панель: https://<host>.ts.net:30443 - с устройств в tailnet.
+# Живёт вместе с моделью: `gpu up` поднимает панель, `gpu down` и idle-сайдкар (k8s/llm.yaml) гасят;
+# Агент - DaemonSet только на спот-ноде, уходит с ней. Данные панели (SQLite) - PVC на локальном хосте.
+#
+# HTTPS терминирует сама панель сертификатом `tailscale cert` (секрет pulse-tls и адрес в configmap pulse-config кладёт
+# gpu: pulse_tls при apply/up). За HTTP-прокси (tailscale serve) нельзя: Pulse не читает X-Forwarded-*, и браузерные
+# POST падают на проверке Origin. Агент ходит на тот же https-адрес (проверка сертификата и Host), но физически -
+# через свой socat 127.0.0.1:18443 -> сервис панели (-connect-address), по flannel поверх tailscale.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: pulse-data}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 2Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: pulse}
+spec:
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: pulse}}
+  template:
+    metadata: {labels: {app: pulse}}
+    spec:
+      initContainers:
+        - name: fetch   # Релиз с GitHub, сверка SHA-256 с зафиксированной
+          image: alpine:3.22
+          env:
+            - {name: URL, value: https://github.com/HubbaBubbaPrepod/pulse-monitor/releases/download/v0.7.2/pulse-monitor_v0.7.2_linux_amd64.tar.gz}
+            - {name: SHA, value: 5c51eff910601c738b84fb1bc3c3abed72f605dd15081c9a8c50ff9abb53315c}
+          command: [sh, -euc, 'wget -qO /tmp/p.tgz "$URL" && echo "$SHA  /tmp/p.tgz" | sha256sum -c - && tar -xzf /tmp/p.tgz -C /opt/pulse']
+          volumeMounts: [{name: bin, mountPath: /opt/pulse}]
+      containers:
+        - name: monitor
+          image: alpine:3.22
+          envFrom: [{configMapRef: {name: pulse-config}}]
+          # Интерфейс: своя сборка с модулями на "Обзоре" (pulse/ui/build-ui.sh), если её нет - штатный из релиза
+          command:
+            - sh
+            - -c
+            - |
+              ui=/ui; [ -f /ui/index.html ] || ui=/opt/pulse/out
+              exec /opt/pulse/pulse-monitor -addr 0.0.0.0:8443 -data /data -static "$ui" \
+                -tls-cert /tls/tls.crt -tls-key /tls/tls.key -public-url "$PULSE_URL"
+          ports: [{containerPort: 8443}]
+          volumeMounts: [{name: bin, mountPath: /opt/pulse}, {name: data, mountPath: /data}, {name: tls, mountPath: /tls, readOnly: true},
+                         {name: ui, mountPath: /ui, readOnly: true}]
+          resources: {requests: {cpu: 20m, memory: 64Mi}}
+      volumes:
+        - {name: bin, emptyDir: {}}
+        - {name: data, persistentVolumeClaim: {claimName: pulse-data}}
+        - {name: tls, secret: {secretName: pulse-tls}}
+        - {name: ui, hostPath: {path: __PULSE_UI__, type: DirectoryOrCreate}}   # gpu apply подставляет $PWD/pulse/ui/out
+---
+apiVersion: v1
+kind: Service
+metadata: {name: pulse}
+spec:
+  type: NodePort
+  selector: {app: pulse}
+  ports: [{port: 8443, targetPort: 8443, nodePort: 30443}]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: pulse-agent}
+spec:
+  selector: {matchLabels: {app: pulse-agent}}
+  template:
+    metadata: {labels: {app: pulse-agent}}
+    spec:
+      nodeSelector: {spot-llm/gpu: "true"}
+      tolerations: [{key: spot-llm/gpu, operator: Exists, effect: NoSchedule}]
+      runtimeClassName: nvidia            # nvidia-smi для GPU-метрик
+      hostNetwork: true                   # Сеть/соединения ноды, а не пода
+      hostPID: true                       # Процессы ноды
+      dnsPolicy: ClusterFirstWithHostNet  # llm.default.svc и pulse.default.svc из hostNetwork
+      initContainers:
+        - name: fetch
+          image: alpine:3.22
+          env:
+            - {name: URL, value: https://github.com/HubbaBubbaPrepod/pulse-agent/releases/download/v0.7.1/pulse-agent_v0.7.1_linux_amd64.tar.gz}
+            - {name: SHA, value: db72aeaf9b3ed8c27a50281b91c8d8534f5433311cf21fe9cd2e6e02f72517ca}
+          command: [sh, -euc, 'wget -qO /tmp/a.tgz "$URL" && echo "$SHA  /tmp/a.tgz" | sha256sum -c - && tar -xzf /tmp/a.tgz -C /opt/pulse pulse-agent']
+          volumeMounts: [{name: bin, mountPath: /opt/pulse}]
+      containers:
+        - name: agent
+          image: debian:bookworm-slim       # glibc: nvidia-smi, который подкладывает nvidia runtime
+          env:
+            # gopsutil в агенте читает хост через эти префиксы (диски, память, процессы ноды)
+            - {name: HOST_PROC, value: /host/proc}
+            - {name: HOST_SYS, value: /host/sys}
+            - {name: HOST_ROOT, value: /host}
+            - {name: HOST_ETC, value: /host/etc}
+            - {name: SSL_CERT_FILE, value: /host/etc/ssl/certs/ca-certificates.crt}   # В debian-slim нет корневых CA
+            - {name: NVIDIA_VISIBLE_DEVICES, value: all}
+            - {name: NVIDIA_DRIVER_CAPABILITIES, value: utility}
+          # Токен и ID узла кладёт `gpu pulse-token` (секрет pulse-agent); без него ждём, а не падаем
+          envFrom: [{configMapRef: {name: pulse-config}}]
+          command:
+            - sh
+            - -c
+            - |
+              until [ -s /etc/pulse/token ] && [ -s /etc/pulse/server ]; do echo "нет секрета pulse-agent: ./gpu pulse-token"; sleep 60; done
+              exec /opt/pulse/pulse-agent -url "$PULSE_URL" -connect-address 127.0.0.1:18443 -server "$(cat /etc/pulse/server)" \
+                -token-file /etc/pulse/token -state /var/lib/pulse-agent -interval 2s
+          volumeMounts:
+            - {name: bin, mountPath: /opt/pulse}
+            - {name: host, mountPath: /host, readOnly: true, mountPropagation: HostToContainer}
+            - {name: pulse, mountPath: /etc/pulse, readOnly: true}
+            - {name: llm-key, mountPath: /etc/llm-key, readOnly: true}   # Для модуля llama (key_file)
+            - {name: state, mountPath: /var/lib/pulse-agent}
+          resources: {requests: {cpu: 20m, memory: 48Mi}}
+        - name: proxy   # Агент -> 127.0.0.1:18443 -> панель на локальном хосте (TLS сквозной, socat его не трогает)
+          image: alpine/socat:1.8.0.3
+          args: ["TCP-LISTEN:18443,bind=127.0.0.1,fork,reuseaddr", "TCP:pulse.default.svc:8443"]
+          resources: {requests: {cpu: 5m, memory: 16Mi}}
+      volumes:
+        - {name: bin, emptyDir: {}}
+        - {name: state, emptyDir: {}}
+        - {name: host, hostPath: {path: /}}
+        - name: pulse
+          secret: {secretName: pulse-agent, optional: true}
+        - name: llm-key
+          secret: {secretName: llm-api-key, optional: true}

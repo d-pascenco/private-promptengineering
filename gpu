@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+# spot-llm: своя модель на спотовой GPU-ноде AWS, кластер (k3s) - на локальном хосте.
+#   ./gpu setup     один раз: локальный k3s, AWS (CloudFormation), секреты, autoscaler
+#   ./gpu key       ключ API и публичная ссылка (tailscale funnel)
+#   ./gpu up        поднять модель (autoscaler арендует ноду; нет спота -> следующий регион из REGIONS)
+#   ./gpu down      погасить модель; autoscaler удалит ноду через ~5 мин (--now: сразу)
+#   ./gpu info      ссылки на сервисы и шпаргалка команд (печатается и в конце up)
+#   ./gpu status    ноды, поды, инстансы ASG
+#   ./gpu logs      лог llama-server
+#   ./gpu pulse-token  сохранить ID узла и токен агента Pulse (панель: gpu up печатает адрес)
+#   ./gpu price     текущие спотовые цены на INSTANCE_TYPES
+#   ./gpu apply     применить правки config.env / k8s/; новый регион из REGIONS настраивается здесь
+#   ./gpu destroy   удалить всё в AWS
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+set -a; . ./config.env; set +a
+export AWS_REGION=$HOME_REGION
+REGION_LIST=${REGIONS//,/ }
+all_regions() { printf '%s\n' "$HOME_REGION" $REGION_LIST | awk '!s[$0]++'; }
+CA=deploy/cluster-autoscaler-aws-cluster-autoscaler
+KUBECONFIG=$HOME/.kube/spot-llm.yaml; export KUBECONFIG
+STACK=spot-llm
+
+k() { kubectl "$@"; }
+need() { command -v "$1" >/dev/null || { echo "нет $1: $2" >&2; exit 1; }; }
+
+k3s_running() { systemctl is-active -q k3s; }
+gpu_key() { k get secret llm-api-key -o jsonpath='{.data.key}' | base64 -d; }
+start_k3s() { k3s_running || { echo "запускаю k3s..."; sudo systemctl start k3s; }; until k get nodes >/dev/null 2>&1; do sleep 2; done; }
+
+ssm_put() { aws ssm put-parameter --region "$1" --overwrite --type SecureString --name "/spot-llm/$2" --value "$3" >/dev/null; }
+ssm_get() { aws ssm get-parameter --region "$HOME_REGION" --with-decryption --name "/spot-llm/$1" --query Parameter.Value --output text; }
+
+# Регионы: autoscaler работает в одном за раз, gpu up переключает его туда, где дали спот
+asg_q() { aws autoscaling describe-auto-scaling-groups --region "$1" --auto-scaling-group-names spot-llm \
+  --query "AutoScalingGroups[0].$2" --output text 2>/dev/null || true; }
+asg_zero() { aws autoscaling set-desired-capacity --region "$1" --auto-scaling-group-name spot-llm --desired-capacity 0 2>/dev/null || true; }
+last_activity() { aws autoscaling describe-scaling-activities --region "$1" --auto-scaling-group-name spot-llm --max-items 1 \
+  --query 'Activities[0].[ActivityId,StatusCode]' --output text 2>/dev/null | head -1 || true; }
+# Спот-квота G (L-3819A6DF) не меньше одной xlarge = 4 vCPU
+quota_ok() { local v; v=$(aws service-quotas get-service-quota --region "$1" --service-code ec2 --quota-code L-3819A6DF \
+  --query Quota.Value --output text 2>/dev/null || echo 0); [ "${v%.*}" -ge 4 ] 2>/dev/null; }
+node_region() { local r; for r in $REGION_LIST; do [ "$(asg_q "$r" 'length(Instances)')" -gt 0 ] 2>/dev/null && { echo "$r"; return; }; done; true; }
+# В k3s без облачного контроллера нода удалённого инстанса висит NotReady вечно -> убираем, если инстанса нет ни в одной ASG
+drop_dead_nodes() {
+  local live n id; live=$(for r in $(all_regions); do asg_q "$r" 'Instances[].InstanceId'; done)
+  k get nodes -l spot-llm/gpu=true -o jsonpath='{range .items[*]}{.metadata.name} {.spec.providerID}{"\n"}{end}' 2>/dev/null |
+  while read -r n id; do grep -q -- "${id##*/}" <<<"$live" || k delete node "$n" --wait=false; done
+}
+node_ready() { k get nodes -l spot-llm/gpu=true 2>/dev/null | grep -q ' Ready'; }
+ca_region() { k -n kube-system get $CA -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="AWS_REGION")].value}' 2>/dev/null || true; }
+
+# Переключение autoscaler на регион $1 (если тот же регион - просто перезапуск, он сбрасывает backoff); ASG других регионов -> 0
+use_region() {
+  if [ "$(ca_region)" = "$1" ]; then k -n kube-system rollout restart $CA >/dev/null
+  else k -n kube-system set env $CA AWS_REGION="$1" >/dev/null; autoscaler_chart "$1" >/dev/null; fi
+  k -n kube-system rollout status $CA --timeout=3m >/dev/null
+  local o; for o in $(all_regions); do [ "$o" = "$1" ] || asg_zero "$o"; done
+}
+
+# Ждём ноду в регионе $1; если инстанса нет и (ASG сообщил о неудаче или прошло REGION_WAIT_MINUTES) -> возвращаем 1
+try_region() {
+  local r=$1 st act last end=$((SECONDS + REGION_WAIT_MINUTES * 60))
+  use_region "$r"; last=$(last_activity "$r")
+  until node_ready; do
+    st=$(asg_q "$r" 'Instances[0].[InstanceType,LifecycleState]'); act=$(last_activity "$r")
+    printf '\r  %s: %s        ' "$r" "${st/None/жду спот}"
+    if [ "${st:-None}" = None ] && { [ $SECONDS -ge $end ] || { [ "$act" != "$last" ] && [[ $act == *Failed ]]; }; }; then
+      echo; echo "  $r: спота нет -> следующий регион"; return 1
+    fi
+    sleep 10
+  done
+  echo
+}
+
+# Всё регионозависимое одинаково в каждом регионе: шифрование дисков по умолчанию, стек, секреты ноды (копия из HOME_REGION)
+sync_regions() {
+  local r vpc subnets n
+  for r in $(all_regions); do
+    echo "== $r"
+    aws ec2 enable-ebs-encryption-by-default --region "$r" >/dev/null
+    vpc=$(aws ec2 describe-vpcs --region "$r" --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text)
+    subnets=$(aws ec2 describe-subnets --region "$r" --filters Name=vpc-id,Values="$vpc" --query 'Subnets[].SubnetId' --output text | tr '\t' ,)
+    aws cloudformation deploy --region "$r" --stack-name $STACK --template-file aws.yaml --capabilities CAPABILITY_NAMED_IAM \
+      --no-fail-on-empty-changeset --parameter-overrides VpcId="$vpc" Subnets="$subnets" InstanceTypes="$INSTANCE_TYPES" \
+      HomeLostMinutes="$HOME_LOST_MINUTES" MaxHours="$MAX_HOURS" BudgetUsd="$BUDGET_USD" BudgetEmail="$BUDGET_EMAIL" \
+      Home=$([ "$r" = "$HOME_REGION" ] && echo true || echo false)
+    ssm_put "$r" k3s-version "$K3S_VERSION"
+    [ "$r" = "$HOME_REGION" ] || for n in tailscale-authkey k3s-token server-ip; do ssm_put "$r" $n "$(ssm_get $n)"; done
+  done
+}
+
+install_k3s() {
+  command -v k3s >/dev/null && return
+  local ip; ip=$(tailscale ip -4)
+  # Кластер слушает только Tailscale; NodePort (модель) - только localhost и tailnet, не локальная сеть
+  curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=$K3S_VERSION INSTALL_K3S_SKIP_ENABLE=true sudo -E sh -s - server \
+    --node-ip "$ip" --advertise-address "$ip" --tls-san "$ip" --flannel-iface tailscale0 \
+    --disable traefik --disable servicelb --disable-cloud-controller \
+    --kube-proxy-arg nodeport-addresses=127.0.0.0/8,100.64.0.0/10
+}
+
+# Панель Pulse (k8s/pulse.yaml) живёт вместе с моделью (idle-сайдкар гасит её тоже)
+# HTTPS для Pulse: сертификат tailscale на имя хоста (живёт 90 дней; tailscale cert сам перевыпускает ближе к концу,
+# а под панели перечитывает его при каждом gpu up) + адрес панели для панели и агента
+pulse_tls() {
+  local d t; d=$(tailscale status --json | jq -r '.Self.DNSName | rtrimstr(".")'); t=$(mktemp -d)
+  sudo tailscale cert --cert-file "$t/crt" --key-file "$t/key" "$d" >/dev/null 2>&1 && sudo chown "$USER" "$t"/*
+  k create secret tls pulse-tls --cert="$t/crt" --key="$t/key" --dry-run=client -o yaml | k apply -f - >/dev/null
+  k create configmap pulse-config --from-literal=PULSE_URL="https://$d:30443" --dry-run=client -o yaml | k apply -f - >/dev/null
+  rm -rf "$t"
+}
+monitoring() { [ "$1" = 1 ] && pulse_tls; k scale deploy/pulse --replicas="$1" >/dev/null 2>&1 || true; }
+
+# Ссылки и шпаргалка - печатается в конце gpu up и по gpu info
+info() {
+  local ts pulse node fun
+  ts=$(tailscale ip -4 2>/dev/null | head -1) || true
+  pulse=$(k get configmap pulse-config -o jsonpath='{.data.PULSE_URL}' 2>/dev/null) || true
+  local r; for r in $(all_regions); do
+    node+="$(aws ec2 describe-instances --region "$r" --filters Name=tag:aws:autoscaling:groupName,Values=spot-llm \
+      Name=instance-state-name,Values=pending,running --query 'Reservations[].Instances[].[InstanceType,Placement.AvailabilityZone]' --output text 2>/dev/null) " || true
+  done
+  fun=$(tailscale funnel status 2>/dev/null | grep -o 'https://[^ ]*' | head -1) || true
+  cat <<INFO
+
+=== spot-llm ===
+нода:        ${node:-нет}   (gpu price - цены; гаснет сама через $IDLE_MINUTES мин без запросов)
+модель:      $MODEL_FILE, ctx $CTX
+чат (веб):   http://127.0.0.1:30080   с телефона: http://$ts:30080${fun:+   публично: $fun}
+API:         http://127.0.0.1:30080/v1   ключ: gpu key
+мониторинг:  ${pulse:-Pulse не настроен}   (нода, GPU, слоты, ток/с)
+
+команды:
+  gpu up | down [--now]   поднять / погасить модель, ноду и мониторинг
+  gpu status | logs       ноды и поды / лог llama-server
+  gpu info | key | price  эта справка / ключ API / спот-цены
+  gpu apply               применить правки config.env, k8s/
+  gpu pulse-token         токен агента Pulse (один раз)
+INFO
+}
+
+apply_k8s() {
+  k create configmap llm-config --from-env-file=config.env --dry-run=client -o yaml | k apply -f -
+  # Сохраняем текущее число реплик, иначе apply гасит работающую модель (в манифесте 0)
+  local r; r=$(k get deploy llm -o jsonpath='{.spec.replicas}' 2>/dev/null || true)
+  sed "s/^  replicas: 0$/  replicas: ${r:-0}/" k8s/llm.yaml | k apply -f -
+  pulse_tls; sed "s#__PULSE_UI__#$PWD/pulse/ui/out#" k8s/pulse.yaml | k apply -f -
+  local cr; cr=$(ca_region); autoscaler_chart "${cr:-${REGION_LIST%% *}}"
+}
+
+# Встроенный в k3s helm-controller ставит cluster-autoscaler для региона $1
+autoscaler_chart() {
+  k apply -f - <<EOF
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata: {name: cluster-autoscaler, namespace: kube-system}
+spec:
+  repo: https://kubernetes.github.io/autoscaler
+  chart: cluster-autoscaler
+  version: 9.60.0
+  targetNamespace: kube-system
+  valuesContent: |
+    cloudProvider: aws
+    awsRegion: $1
+    autoDiscovery: {clusterName: spot-llm}
+    envFromSecret: aws-autoscaler
+    extraArgs:
+      scale-down-unneeded-time: 5m
+      scale-down-delay-after-add: 5m
+      max-node-provision-time: 15m
+      skip-nodes-with-local-storage: false
+EOF
+}
+
+case ${1:-help} in
+setup)
+  need aws "sudo pacman -S aws-cli-v2 && aws configure"
+  need tailscale "установите tailscale"
+  aws sts get-caller-identity --query Account --output text >/dev/null
+  install_k3s
+  sudo systemctl start k3s
+  until sudo test -f /etc/rancher/k3s/k3s.yaml; do sleep 2; done
+  mkdir -p ~/.kube
+  sudo install -m 600 -o "$USER" /etc/rancher/k3s/k3s.yaml "$KUBECONFIG"
+  start_k3s
+
+  echo "== секреты ноды -> SSM Parameter Store (шифрованные), в остальные регионы копируются"
+  read -rsp "Tailscale auth key (reusable + ephemeral, admin -> Settings -> Keys): " ts; echo
+  ssm_put "$HOME_REGION" tailscale-authkey "$ts"
+  ssm_put "$HOME_REGION" k3s-token "$(sudo cat /var/lib/rancher/k3s/server/node-token)"
+  ssm_put "$HOME_REGION" server-ip "$(tailscale ip -4)"
+
+  echo "== AWS по всем регионам: шифрование дисков, CloudFormation (IAM, launch template, ASG, бюджет), секреты"
+  sync_regions
+
+  echo "== ключ autoscaler -> секрет k8s (на экран не выводится)"
+  for old in $(aws iam list-access-keys --user-name spot-llm-autoscaler --query 'AccessKeyMetadata[].AccessKeyId' --output text); do
+    aws iam delete-access-key --user-name spot-llm-autoscaler --access-key-id "$old"
+  done
+  aws iam create-access-key --user-name spot-llm-autoscaler --query 'AccessKey.[AccessKeyId,SecretAccessKey]' --output text |
+    { read -r id secret; k -n kube-system create secret generic aws-autoscaler --from-literal=AWS_ACCESS_KEY_ID="$id" \
+        --from-literal=AWS_SECRET_ACCESS_KEY="$secret" --dry-run=client -o yaml | k apply -f -; }
+
+  read -rsp "HuggingFace token (Enter - без него): " hf; echo
+  [ -n "$hf" ] && k create secret generic hf-token --from-literal=token="$hf" --dry-run=client -o yaml | k apply -f -
+  k get secret llm-api-key >/dev/null 2>&1 || k create secret generic llm-api-key --from-literal=key="$(openssl rand -hex 24)"
+  apply_k8s
+  sudo tailscale funnel --bg 30080   # Публичный https://<host>.ts.net - чат спросит ключ (gpu key)
+  echo "готово. ./gpu up - поднять модель"
+  ;;
+pulse-token)  # Из панели Pulse: узел -> настройки -> ID и токен агента
+  read -rp "ID узла (server): " sid; read -rsp "токен агента: " tok; echo
+  k create secret generic pulse-agent --from-literal=server="$sid" --from-literal=token="$tok" --dry-run=client -o yaml | k apply -f -
+  k rollout restart ds/pulse-agent >/dev/null 2>&1 || true; echo "сохранено; агент подхватит на спот-ноде" ;;
+key) echo "ключ: $(gpu_key)"; tailscale funnel status | grep -o 'https://[^ ]*' | head -1 ;;
+apply) start_k3s; sync_regions; apply_k8s ;;
+up)
+  start_k3s
+  drop_dead_nodes
+  k scale deploy/llm --replicas=1
+  monitoring 1
+  echo "арендую спот-ноду и качаю модель (обычно 4-6 мин, если спот есть)..."
+  # Порядок: регион, где нода уже есть, потом REGIONS; без спот-квоты - пропуск; по кругу, пока не дадут
+  order=$(node_region)
+  for r in $REGION_LIST; do
+    if quota_ok "$r"; then order+=" $r"; else echo "  $r: спот-квоты G меньше 4 vCPU, пропускаю"; fi
+  done
+  order=$(printf '%s\n' $order | awk '!s[$0]++')
+  [ -n "$order" ] || { echo "ни в одном регионе нет спот-квоты"; exit 1; }
+  until node_ready; do for r in $order; do try_region "$r" && break; done; done
+  echo "нода в кластере, жду модель..."
+  k rollout status deploy/llm --timeout=30m
+  k rollout status deploy/pulse --timeout=5m >/dev/null 2>&1 || echo "  Pulse ещё поднимается"
+  info
+  ;;
+info) info ;;
+down)
+  k scale deploy/llm --replicas=0
+  monitoring 0
+  if [ "${2:-}" = --now ]; then
+    for r in $(all_regions); do asg_zero "$r"; done
+    echo "нода удаляется сейчас"
+  else echo "модель погашена; autoscaler удалит ноду через ~5 мин (./gpu down --now - сразу)"; fi
+  ;;
+status)
+  k get nodes -o wide 2>/dev/null || echo "k3s не запущен"
+  k get pods -o wide 2>/dev/null || true
+  echo "autoscaler: регион $(ca_region)"
+  for r in $(all_regions); do
+    echo "$r: desired $(asg_q "$r" DesiredCapacity)  $(asg_q "$r" 'Instances[].[InstanceId,InstanceType,AvailabilityZone,LifecycleState]')"
+  done
+  ;;
+logs) k logs deploy/llm -c llama -f --tail=100 ;;
+price)
+  for r in $REGION_LIST; do
+    aws ec2 describe-spot-price-history --region "$r" --instance-types ${INSTANCE_TYPES//,/ } --product-descriptions Linux/UNIX \
+      --start-time "$(date -u +%FT%TZ)" --query 'SpotPriceHistory[].[SpotPrice,InstanceType,AvailabilityZone]' --output text
+  done | sort -n
+  ;;
+destroy)
+  k scale deploy/llm --replicas=0 2>/dev/null || true
+  for id in $(aws iam list-access-keys --user-name spot-llm-autoscaler --query 'AccessKeyMetadata[].AccessKeyId' --output text 2>/dev/null); do
+    aws iam delete-access-key --user-name spot-llm-autoscaler --access-key-id "$id"
+  done
+  for r in $(all_regions); do
+    aws cloudformation delete-stack --region "$r" --stack-name $STACK
+    aws cloudformation wait stack-delete-complete --region "$r" --stack-name $STACK
+    aws ssm delete-parameters --region "$r" --names /spot-llm/tailscale-authkey /spot-llm/k3s-token /spot-llm/server-ip /spot-llm/k3s-version >/dev/null
+  done
+  echo "в AWS ничего не осталось. Локальный k3s: sudo /usr/local/bin/k3s-uninstall.sh"
+  ;;
+*) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

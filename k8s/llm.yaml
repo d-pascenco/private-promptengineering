@@ -1,0 +1,90 @@
+# Модель на спотовой GPU-ноде. replicas 0 <-> 1 переключает ./gpu up|down.
+# Параметры модели берутся из ConfigMap llm-config (= config.env).
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: llm}
+spec:
+  replicas: 0
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: llm}}
+  template:
+    metadata: {labels: {app: llm}}
+    spec:
+      serviceAccountName: llm-idle
+      runtimeClassName: nvidia
+      nodeSelector: {spot-llm/gpu: "true"}
+      tolerations: [{key: spot-llm/gpu, operator: Exists, effect: NoSchedule}]
+      containers:
+        - name: llama
+          image: ghcr.io/ggml-org/llama.cpp:server-cuda@sha256:f28803153f5ce48a6c8deaef694f58fca09b5dd79baca75fced670ec23b7bd71
+          args: [--host, 0.0.0.0, --port, "8080", --hf-repo, $(MODEL_REPO), --hf-file, $(MODEL_FILE),
+                 -c, $(CTX), --parallel, "4", --kv-unified, -ctk, q8_0, -ctv, q8_0, -ctkd, q8_0, -ctvd, q8_0, -ngl, "999", -fa, "on", --no-mmproj, --jinja, --metrics, --api-key, $(API_KEY),
+                 # g6e.xlarge (L40S 48 ГБ): 4 слота под параллельные запросы; kv-unified: общий пул CTX, а не CTX/4 на слот
+                 # KV q8_0 (и черновика MTP -ctkd/-ctvd). На 24-ГБ нодах было: 2 слота, CTX 32K, -ub 256 (иначе OOM)
+                 # MTP: модель предлагает до 6 токенов вперёд, сервер проверяет их одним проходом
+                 --spec-type, draft-mtp, --spec-draft-n-max, "6"]
+          envFrom: [{configMapRef: {name: llm-config}}]
+          env:
+            - {name: LLAMA_CACHE, value: /models}
+            - {name: NVIDIA_VISIBLE_DEVICES, value: all}
+            - {name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,utility"}
+            - name: HF_TOKEN
+              valueFrom: {secretKeyRef: {name: hf-token, key: token, optional: true}}
+            # Ключ нужен, т.к. чат может быть открыт через tailscale funnel (gpu setup создаёт секрет)
+            - name: API_KEY
+              valueFrom: {secretKeyRef: {name: llm-api-key, key: key}}
+          ports: [{containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 5}
+          resources: {requests: {cpu: "2", memory: 8Gi}}
+          # Локальный NVMe ноды (Deep Learning AMI монтирует его сюда)
+          volumeMounts: [{name: models, mountPath: /models}]
+        # Если нет запросов IDLE_MINUTES подряд -> replicas 0, дальше autoscaler удалит ноду
+        - name: idle
+          image: alpine/k8s:1.37.2
+          envFrom: [{configMapRef: {name: llm-config}}]
+          env:
+            - name: API_KEY
+              valueFrom: {secretKeyRef: {name: llm-api-key, key: key}}
+          command:
+            - sh
+            - -c
+            - |
+              IDLE_MINUTES=${IDLE_MINUTES:-30}; idle=0; last=
+              while sleep 60; do
+                m=$(curl -s -H "Authorization: Bearer $API_KEY" localhost:8080/metrics | grep -E '^llamacpp:(prompt_tokens_total|tokens_predicted_total|requests_processing)')
+                if [ "$m" != "$last" ] || echo "$m" | grep -q 'requests_processing [1-9]'; then idle=0; last=$m; else idle=$((idle+1)); fi
+                # Вместе с моделью гасим панель Pulse (k8s/pulse.yaml)
+                if [ "$idle" -ge "$IDLE_MINUTES" ]; then
+                  kubectl scale deploy/llm --replicas=0
+                  kubectl scale deploy/pulse --replicas=0 2>/dev/null || true
+                fi
+              done
+          resources: {requests: {cpu: 10m, memory: 32Mi}}
+      volumes:
+        - {name: models, hostPath: {path: /opt/dlami/nvme/models, type: DirectoryOrCreate}}
+---
+# Доступ локально: http://127.0.0.1:30080 (и по Tailscale-адресу хоста, но не из локальной сети)
+apiVersion: v1
+kind: Service
+metadata: {name: llm}
+spec:
+  type: NodePort
+  selector: {app: llm}
+  ports: [{port: 8080, targetPort: 8080, nodePort: 30080}]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: llm-idle}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: llm-idle}
+rules:
+  - {apiGroups: [apps], resources: [deployments], resourceNames: [llm, pulse], verbs: [get]}
+  - {apiGroups: [apps], resources: [deployments/scale], resourceNames: [llm, pulse], verbs: [get, patch, update]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: llm-idle}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: llm-idle}
+subjects: [{kind: ServiceAccount, name: llm-idle}]

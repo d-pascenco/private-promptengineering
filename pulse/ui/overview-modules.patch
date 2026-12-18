@@ -1,0 +1,73 @@
+diff --git a/app/globals.css b/app/globals.css
+index e322073..b391004 100644
+--- a/app/globals.css
++++ b/app/globals.css
+@@ -3575,3 +3575,7 @@ body {
+     padding: 0 12px;
+   }
+ }
++
++/* spot-llm: модули на "Обзоре" */
++.overview-module { margin-top: 24px; }
++.overview-module-title { font-size: 1rem; font-weight: 600; margin: 0 0 12px; opacity: .8; }
+diff --git a/components/overview.tsx b/components/overview.tsx
+index 2e99196..c602a89 100644
+--- a/components/overview.tsx
++++ b/components/overview.tsx
+@@ -20,6 +20,7 @@ import { AnimatedNumber, PageHeading, PageMotion, Panel, Skeleton, Status } from
+ import { Chart, Sparkline, Telemetry } from './chart';
+ import { ProcessTable } from './processes';
+ import { LogFeed } from './logs';
++import { OverviewModules } from './overview-modules';
+ import { addressLabel, csv, download } from '@/lib/data';
+ import { OSIcon } from './icons';
+ export function Metrics() {
+@@ -344,6 +345,7 @@ export function Overview() {
+                     <Chart />
+                     <ResourceCard />
+                   </div>
++                  <OverviewModules />
+                   <div className="bottom-grid">
+                     <Panel className="process-preview">
+                       <div className="panel-title">
+diff --git a/components/overview-modules.tsx b/components/overview-modules.tsx
+new file mode 100644
+index 0000000..5d7aa56
+--- /dev/null
++++ b/components/overview-modules.tsx
+@@ -0,0 +1,35 @@
++'use client';
++// spot-llm: данные включённых модулей (v1) прямо на "Обзоре" - те же карточки/графики/таблицы, что на странице модуля.
++import { useEffect, useState } from 'react';
++import { api } from '@/lib/monitor';
++import { type ModuleManifest, type ModuleAssignment } from '@/lib/modules';
++import { ModuleDataView } from './module-data-view';
++import { useMonitor } from './provider';
++
++export function OverviewModules() {
++  const { server } = useMonitor();
++  const id = server?.id;
++  const [modules, setModules] = useState<ModuleManifest[]>([]);
++  useEffect(() => {
++    if (!id) return;
++    const abort = new AbortController();
++    Promise.all([
++      api<ModuleManifest[]>('/modules', { signal: abort.signal }),
++      api<Record<string, ModuleAssignment>>(`/servers/${encodeURIComponent(id)}/modules`, { signal: abort.signal }),
++    ])
++      .then(([all, assigned]) => setModules(all.filter((m) => assigned[m.id]?.enabled)))
++      .catch(() => setModules([]));
++    return () => abort.abort();
++  }, [id]);
++  if (!id) return null;
++  return (
++    <>
++      {modules.map((m) => (
++        <section key={`${m.id}-${m.version}-${id}`} className="overview-module">
++          <h2 className="overview-module-title">{m.name}</h2>
++          <ModuleDataView module={m} endpoint={`/servers/${encodeURIComponent(id)}/modules/${encodeURIComponent(m.id)}/data`} />
++        </section>
++      ))}
++    </>
++  );
++}
