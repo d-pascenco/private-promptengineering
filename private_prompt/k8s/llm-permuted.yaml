@@ -1,0 +1,97 @@
+# Манифест с permuted.gguf под 48 ГБ (g6e.xlarge), отдельно от корневого k8s/llm.yaml.
+# Ставить через private_prompt/deploy_permuted.sh, не смешивать с llm-permuted-24g.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: llm}
+spec:
+  replicas: 0
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: llm}}
+  template:
+    metadata: {labels: {app: llm}}
+    spec:
+      serviceAccountName: llm-idle
+      runtimeClassName: nvidia
+      nodeSelector: {spot-llm/gpu: "true"}
+      tolerations: [{key: spot-llm/gpu, operator: Exists, effect: NoSchedule}]
+      initContainers:
+        - name: fetch-model
+          image: alpine:3.20
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -e
+              if [ -s /models/permuted.gguf ]; then
+                echo "permuted.gguf уже есть"
+                exit 0
+              fi
+              apk add --no-cache curl >/dev/null
+              curl -fL --retry 5 --retry-delay 5 -o /models/permuted.gguf.tmp "$MODEL_URL"
+              mv /models/permuted.gguf.tmp /models/permuted.gguf
+          env:
+            - name: MODEL_URL
+              valueFrom: {secretKeyRef: {name: model-url, key: url}}
+          volumeMounts: [{name: models, mountPath: /models}]
+      containers:
+        - name: llama
+          image: ghcr.io/ggml-org/llama.cpp:server-cuda@sha256:f28803153f5ce48a6c8deaef694f58fca09b5dd79baca75fced670ec23b7bd71
+          args: [--host, 0.0.0.0, --port, "8080", --model, /models/permuted.gguf,
+                 -c, $(CTX), --parallel, "4", --kv-unified, -ctk, q8_0, -ctv, q8_0, -ctkd, q8_0, -ctvd, q8_0, -ngl, "999", -fa, "on", --no-mmproj, --jinja, --metrics, --api-key, $(API_KEY)]
+          envFrom: [{configMapRef: {name: llm-config}}]
+          env:
+            - {name: LLAMA_CACHE, value: /models}
+            - {name: NVIDIA_VISIBLE_DEVICES, value: all}
+            - {name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,utility"}
+            - name: API_KEY
+              valueFrom: {secretKeyRef: {name: llm-api-key, key: key}}
+          ports: [{containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 5}
+          resources: {requests: {cpu: "2", memory: 8Gi}}
+          volumeMounts: [{name: models, mountPath: /models}]
+        - name: idle
+          image: alpine/k8s:1.37.2
+          envFrom: [{configMapRef: {name: llm-config}}]
+          env:
+            - name: API_KEY
+              valueFrom: {secretKeyRef: {name: llm-api-key, key: key}}
+          command:
+            - sh
+            - -c
+            - |
+              IDLE_MINUTES=${IDLE_MINUTES:-30}; idle=0; last=
+              while sleep 60; do
+                m=$(curl -s -H "Authorization: Bearer $API_KEY" localhost:8080/metrics | grep -E '^llamacpp:(prompt_tokens_total|tokens_predicted_total|requests_processing)')
+                if [ "$m" != "$last" ] || echo "$m" | grep -q 'requests_processing [1-9]'; then idle=0; last=$m; else idle=$((idle+1)); fi
+                if [ "$idle" -ge "$IDLE_MINUTES" ]; then
+                  kubectl scale deploy/llm --replicas=0
+                  kubectl scale deploy/pulse --replicas=0 2>/dev/null || true
+                fi
+              done
+          resources: {requests: {cpu: 10m, memory: 32Mi}}
+      volumes:
+        - {name: models, hostPath: {path: /opt/dlami/nvme/models, type: DirectoryOrCreate}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: llm}
+spec:
+  type: NodePort
+  selector: {app: llm}
+  ports: [{port: 8080, targetPort: 8080, nodePort: 30080}]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: llm-idle}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: llm-idle}
+rules:
+  - {apiGroups: [apps], resources: [deployments], resourceNames: [llm, pulse], verbs: [get]}
+  - {apiGroups: [apps], resources: [deployments/scale], resourceNames: [llm, pulse], verbs: [get, patch, update]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: llm-idle}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: llm-idle}
+subjects: [{kind: ServiceAccount, name: llm-idle}]

@@ -1,0 +1,2 @@
+-r requirements-service.txt
+mlflow>=2.0

@@ -1,0 +1,43 @@
+# Исходная модель (48 ГБ) для baseline-eval, NodePort 30081.
+# Можно держать рядом с initContainer permuted-модели на той же ноде.
+# /models/original.gguf должен быть заранее скачан на NVMe, MTP выключен.
+# Не применять вместе с llm-baseline-24g.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: llm-baseline}
+spec:
+  replicas: 0
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: llm-baseline}}
+  template:
+    metadata: {labels: {app: llm-baseline}}
+    spec:
+      runtimeClassName: nvidia
+      nodeSelector: {spot-llm/gpu: "true"}
+      tolerations: [{key: spot-llm/gpu, operator: Exists, effect: NoSchedule}]
+      containers:
+        - name: llama
+          image: ghcr.io/ggml-org/llama.cpp:server-cuda@sha256:f28803153f5ce48a6c8deaef694f58fca09b5dd79baca75fced670ec23b7bd71
+          args: [--host, 0.0.0.0, --port, "8080", --model, /models/original.gguf,
+                 -c, $(CTX), --parallel, "4", --kv-unified, -ctk, q8_0, -ctv, q8_0, -ctkd, q8_0, -ctvd, q8_0, -ngl, "999", -fa, "on", --no-mmproj, --jinja, --metrics, --api-key, $(API_KEY)]
+          envFrom: [{configMapRef: {name: llm-config}}]
+          env:
+            - {name: LLAMA_CACHE, value: /models}
+            - {name: NVIDIA_VISIBLE_DEVICES, value: all}
+            - {name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,utility"}
+            - name: API_KEY
+              valueFrom: {secretKeyRef: {name: llm-api-key, key: key}}
+          ports: [{containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 5}
+          resources: {requests: {cpu: "2", memory: 8Gi}}
+          volumeMounts: [{name: models, mountPath: /models}]
+      volumes:
+        - {name: models, hostPath: {path: /opt/dlami/nvme/models, type: DirectoryOrCreate}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: llm-baseline}
+spec:
+  type: NodePort
+  selector: {app: llm-baseline}
+  ports: [{port: 8080, targetPort: 8080, nodePort: 30081}]
