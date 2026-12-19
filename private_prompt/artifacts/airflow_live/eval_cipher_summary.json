@@ -1,0 +1,24 @@
+{
+  "total": 60,
+  "success": 57,
+  "success_rate": 0.95,
+  "avg_prompt_tokens": 71.8,
+  "avg_output_tokens": 231.8,
+  "avg_elapsed": 3.106,
+  "by_category": {
+    "normal": {
+      "total": 45,
+      "success": 42
+    },
+    "borderline": {
+      "total": 9,
+      "success": 9
+    },
+    "invalid": {
+      "total": 6,
+      "success": 6
+    }
+  },
+  "mode": "cipher",
+  "source": "runs/eval_cipher.jsonl"
+}

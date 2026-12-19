@@ -1,0 +1,7 @@
+{
+  "version": "0.1.0",
+  "model_version": "Qwen3.6-35B-A3B-Q4_K-permuted",
+  "mode": "cipher",
+  "dataset_sha256": "5a6158535a47c6cf37e6a298ca214c0f865b6dd1ce45dcb94219b9da2bddb512",
+  "cipher_run_id": "05bc4ce73be4409bb7908c408222dfc2"
+}

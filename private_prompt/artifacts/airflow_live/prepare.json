@@ -1,0 +1,6 @@
+{
+  "cases_path": "eval/cases.jsonl",
+  "cases": 20,
+  "nonempty_cases": 18,
+  "dataset_sha256": "5a6158535a47c6cf37e6a298ca214c0f865b6dd1ce45dcb94219b9da2bddb512"
+}

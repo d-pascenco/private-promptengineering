@@ -1,0 +1,8 @@
+{
+  "passed": true,
+  "min_success": 0.8,
+  "tolerance": 0.0,
+  "candidate_success_rate": 0.95,
+  "baseline_success_rate": 0.95,
+  "reasons": []
+}

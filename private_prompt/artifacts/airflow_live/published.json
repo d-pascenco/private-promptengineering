@@ -1,0 +1,10 @@
+{
+  "published": true,
+  "run_id": "83301f7eef7f4485",
+  "version": "0.1.0",
+  "model_version": "unknown",
+  "dataset_sha256": "5a6158535a47c6cf37e6a298ca214c0f865b6dd1ce45dcb94219b9da2bddb512",
+  "baseline_success_rate": 0.95,
+  "candidate_success_rate": 0.95,
+  "min_success": 0.8
+}

@@ -1,0 +1,36 @@
+{
+  "cases": 18,
+  "tokens": 408,
+  "weight": {
+    "tensor": "token_embd.weight",
+    "vocab_size": 248320,
+    "recovered": 248320,
+    "recovered_fraction": 1.0,
+    "duplicate_rows_in_orig": 0,
+    "true_inv_accuracy": 1.0
+  },
+  "known_plaintext": {
+    "known_prompt": "rewrite_01",
+    "mapped_ids": 29,
+    "target_tokens": 377,
+    "covered": 119,
+    "coverage": 0.3156,
+    "correct": 119,
+    "accuracy_covered": 1.0,
+    "accuracy_total": 0.3156
+  },
+  "frequency": {
+    "source": "same_prompts",
+    "top_k": 100,
+    "mapped": 100,
+    "correct": 100,
+    "top_k_accuracy": 1.0
+  },
+  "frequency_corpus": {
+    "source": "corpus",
+    "top_k": 100,
+    "mapped": 100,
+    "correct": 0,
+    "top_k_accuracy": 0.0
+  }
+}
