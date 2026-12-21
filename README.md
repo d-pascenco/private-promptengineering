@@ -14,7 +14,7 @@
 
 ![Аренда спот-ноды и скачивание модели](private_prompt/docs/demo/1_spot_node.gif)
 
-Остальные гифки по этапам (агент, MLflow, Airflow, FastAPI, Docker) лежат в разделе [Демо](private_prompt/README.md#демо).
+Полная запись прогона на спот-ноде: [видео на YouTube](https://youtu.be/xC3aZKZ78Pg). Остальные гифки по этапам (агент, MLflow, Airflow, FastAPI, Docker) лежат в разделе [Демо](private_prompt/README.md#демо).
 
 ## Стек проекта
 

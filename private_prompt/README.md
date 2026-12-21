@@ -184,7 +184,7 @@ Workflow CI лежит в `../.github/workflows/private_prompt-ci.yml`: прог
 
 ## Демо
 
-Записал полный прогон на настоящей спот-ноде 21.12 и порезал на короткие гифки (они ускорены). На этом прогоне `permuted.gguf` собирался прямо на ноде (`k8s/llm-permuted-onnode-24g.yaml`), минусы этого способа расписал в [SECURITY.md](SECURITY.md).
+Записал полный прогон на настоящей спот-ноде 21.12 ([смотреть полностью на YouTube](https://youtu.be/xC3aZKZ78Pg)) и порезал на короткие гифки (они ускорены). На этом прогоне `permuted.gguf` собирался прямо на ноде (`k8s/llm-permuted-onnode-24g.yaml`), минусы этого способа расписал в [SECURITY.md](SECURITY.md).
 
 Аренда спот-ноды: в eu-north-1 мест не было, нода поднялась в us-east-2, дальше качается модель.
 ![](docs/demo/1_spot_node.gif)
