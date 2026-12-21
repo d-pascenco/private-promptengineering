@@ -193,3 +193,15 @@ def test_validate_raises_airflow_exception_when_gate_blocked(
 
     assert "quality gate" in str(excinfo.value)
     assert not (out_dir / "published.json").exists()
+
+
+def test_dag_conf_overrides_out_dir(monkeypatch, tmp_path):
+    install_fake_airflow(monkeypatch)
+    spec = importlib.util.spec_from_file_location("dag_conf", DAG_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    run = types.SimpleNamespace(conf={"out_dir": str(tmp_path)})
+    assert mod._conf(run, "out_dir", "x") == str(tmp_path)
+    assert mod._conf(None, "out_dir", "x") == "x"
+    rel = types.SimpleNamespace(conf={"out_dir": "artifacts/b"})
+    assert mod._conf(rel, "out_dir", "x") == str(mod.ROOT / "artifacts/b")

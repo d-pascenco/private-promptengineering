@@ -158,7 +158,7 @@ def main(argv=None):
         encoding="utf-8",
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    print(f"сводка: {out_path}")
+    print(f"summary: {out_path}")
     return 0
 
 

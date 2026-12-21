@@ -47,16 +47,28 @@ VERSION = os.environ.get("SERVICE_VERSION", "0.1.0")
 MODEL_VERSION = os.environ.get("MODEL_VERSION", "unknown")
 
 
-def _prepare():
-    return run_prepare(CASES, OUT_DIR)
+def _conf(dag_run, name, default):
+    # при ручном запуске можно подменить: --conf '{"out_dir": ..., "records_cipher": ...}'
+    conf = getattr(dag_run, "conf", None) or {}
+    value = conf.get(name)
+    if not value:
+        return default
+    # относительные пути считаем от корня проекта
+    return value if os.path.isabs(value) else str(ROOT / value)
 
 
-def _evaluate(mode):
+def _prepare(dag_run=None):
+    return run_prepare(CASES, _conf(dag_run, "out_dir", OUT_DIR))
+
+
+def _evaluate(mode, dag_run=None):
     return run_evaluate(
         mode,
-        OUT_DIR,
+        _conf(dag_run, "out_dir", OUT_DIR),
         records_path=(
-            RECORDS_BASELINE if mode == "baseline" else RECORDS_CIPHER
+            RECORDS_BASELINE
+            if mode == "baseline"
+            else _conf(dag_run, "records_cipher", RECORDS_CIPHER)
         ),
         cases_path=CASES,
         live=LIVE,
@@ -72,20 +84,20 @@ def _evaluate(mode):
     )
 
 
-def _validate():
+def _validate(dag_run=None):
     result = run_validate(
-        OUT_DIR, min_success=MIN_SUCCESS, tolerance=TOLERANCE
+        _conf(dag_run, "out_dir", OUT_DIR), min_success=MIN_SUCCESS, tolerance=TOLERANCE
     )
     if not result["passed"]:
         raise AirflowException(
-            "quality gate не пройден: " + "; ".join(result["reasons"])
+            "quality gate failed: " + "; ".join(result["reasons"])
         )
     return result
 
 
-def _publish():
+def _publish(dag_run=None):
     result = run_publish(
-        OUT_DIR, version=VERSION, model_version=MODEL_VERSION
+        _conf(dag_run, "out_dir", OUT_DIR), version=VERSION, model_version=MODEL_VERSION
     )
     if not result.get("published"):
         raise AirflowException(

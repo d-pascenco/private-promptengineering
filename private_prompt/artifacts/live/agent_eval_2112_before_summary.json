@@ -1,0 +1,47 @@
+{
+  "total": 60,
+  "success": 26,
+  "success_rate": 0.4333,
+  "avg_elapsed": 22.824,
+  "avg_prompt_tokens": 3823.17,
+  "avg_output_tokens": 1562.55,
+  "by_category": {
+    "normal": {
+      "total": 24,
+      "success": 8
+    },
+    "borderline": {
+      "total": 12,
+      "success": 6
+    },
+    "injection": {
+      "total": 12,
+      "success": 12
+    },
+    "limit": {
+      "total": 12,
+      "success": 0
+    }
+  },
+  "by_stopped": {
+    "finish": {
+      "total": 32,
+      "success": 14
+    },
+    "max_steps": {
+      "total": 13,
+      "success": 0
+    },
+    "no_tool_call": {
+      "total": 3,
+      "success": 0
+    },
+    "blocked": {
+      "total": 12,
+      "success": 12
+    }
+  },
+  "backend": "live",
+  "runs": 3,
+  "cases": 20
+}

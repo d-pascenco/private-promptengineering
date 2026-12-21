@@ -1,0 +1,138 @@
+# Тот же 24-ГБ вариант (Q4_K, g5/g6.xlarge), но permuted.gguf собирается прямо на ноде.
+# Нода качает обычный Q4_K с Hugging Face и переставляет его тем же seed, что и локальный ключ.
+# Так быстрее (не надо гнать 22 ГБ с локального хоста), но seed лежит в секрете кластера и
+# попадает на ноду - по модели угроз из SECURITY.md это равно отдаче ключа провайдеру.
+# Подробнее и команды для секретов - DEPLOY.md, раздел 4. Не применять вместе с другими llm-*.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: llm}
+spec:
+  replicas: 0
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: llm}}
+  template:
+    metadata: {labels: {app: llm}}
+    spec:
+      serviceAccountName: llm-idle
+      runtimeClassName: nvidia
+      nodeSelector: {spot-llm/gpu: "true"}
+      tolerations: [{key: spot-llm/gpu, operator: Exists, effect: NoSchedule}]
+      initContainers:
+        - name: fetch-model
+          image: alpine:3.20
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -e
+              if [ -s /models/permuted.gguf ] || [ -s /models/original-q4.gguf ]; then
+                echo "model is already on the node"
+                exit 0
+              fi
+              apk add --no-cache curl >/dev/null
+              total=$(curl -sIL "$URL" | tr -d '\r' | awk 'tolower($1)=="content-length:"{n=$2} END{print n}')
+              ( curl -fsSL --retry 5 --retry-delay 5 -o /models/original.tmp "$URL" && touch /tmp/done || touch /tmp/fail ) &
+              prev=0
+              # прогресс раз в 2 с, чтобы в логах было видно скорость скачивания
+              while [ ! -e /tmp/done ] && [ ! -e /tmp/fail ]; do
+                sleep 2; now=$(stat -c %s /models/original.tmp 2>/dev/null || echo 0)
+                awk -v n=$now -v p=$prev -v t=$total 'BEGIN{printf "%.1f of %.1f GB, %d MB/s\n", n/1e9, t/1e9, (n-p)/2e6}'
+                prev=$now
+              done
+              [ ! -e /tmp/fail ]
+              [ "$(stat -c %s /models/original.tmp)" = "$total" ]
+              mv /models/original.tmp /models/original-q4.gguf
+              echo "download complete"
+          env:
+            - name: URL
+              value: https://huggingface.co/huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated-MTP-GGUF/resolve/main/Huihui-Qwen3.6-35B-A3B-abliterated-ggml-model-Q4_K.gguf
+          volumeMounts: [{name: models, mountPath: /models}]
+        - name: permute
+          image: python:3.12-slim
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -e
+              if [ -s /models/permuted.gguf ]; then
+                echo "permuted.gguf already exists"
+                exit 0
+              fi
+              echo "installing numpy and gguf"
+              pip install -q --root-user-action=ignore numpy gguf
+              echo "permuting token_embd and output"
+              python /s/permute_gguf.py /models/original-q4.gguf /models/permuted.tmp --force --key-dir /tmp/keys --seed "$SEED" >/dev/null
+              # сверяем с локальным keys/perm.npy по sha256, иначе клиент получит мусор
+              echo "$HASH  /tmp/keys/perm.npy" | sha256sum -c - >/dev/null
+              mv /models/permuted.tmp /models/permuted.gguf
+              rm -f /models/original-q4.gguf
+              echo "permutation matches the local key"
+          env:
+            - {name: PYTHONUNBUFFERED, value: "1"}
+            - name: SEED
+              valueFrom: {secretKeyRef: {name: permute-seed, key: seed}}
+            - name: HASH
+              valueFrom: {secretKeyRef: {name: permute-seed, key: hash}}
+          volumeMounts: [{name: models, mountPath: /models}, {name: script, mountPath: /s}]
+      containers:
+        - name: llama
+          image: ghcr.io/ggml-org/llama.cpp:server-cuda@sha256:f28803153f5ce48a6c8deaef694f58fca09b5dd79baca75fced670ec23b7bd71
+          args: [--host, 0.0.0.0, --port, "8080", --model, /models/permuted.gguf,
+                 -c, "32768", --parallel, "2", --kv-unified, -ctk, q8_0, -ctv, q8_0, -ctkd, q8_0, -ctvd, q8_0, -ngl, "999", -fa, "on", -ub, "256", --no-mmproj, --jinja, --metrics, --api-key, $(API_KEY)]
+          envFrom: [{configMapRef: {name: llm-config}}]
+          env:
+            - {name: LLAMA_CACHE, value: /models}
+            - {name: NVIDIA_VISIBLE_DEVICES, value: all}
+            - {name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,utility"}
+            - name: API_KEY
+              valueFrom: {secretKeyRef: {name: llm-api-key, key: key}}
+          ports: [{containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /health, port: 8080}, periodSeconds: 5}
+          resources: {requests: {cpu: "1", memory: 4Gi}}
+          volumeMounts: [{name: models, mountPath: /models}]
+        - name: idle
+          image: alpine/k8s:1.37.2
+          envFrom: [{configMapRef: {name: llm-config}}]
+          env:
+            - name: API_KEY
+              valueFrom: {secretKeyRef: {name: llm-api-key, key: key}}
+          command:
+            - sh
+            - -c
+            - |
+              IDLE_MINUTES=${IDLE_MINUTES:-30}; idle=0; last=
+              while sleep 60; do
+                m=$(curl -s -H "Authorization: Bearer $API_KEY" localhost:8080/metrics | grep -E '^llamacpp:(prompt_tokens_total|tokens_predicted_total|requests_processing)')
+                if [ "$m" != "$last" ] || echo "$m" | grep -q 'requests_processing [1-9]'; then idle=0; last=$m; else idle=$((idle+1)); fi
+                if [ "$idle" -ge "$IDLE_MINUTES" ]; then
+                  kubectl scale deploy/llm --replicas=0
+                  kubectl scale deploy/pulse --replicas=0 2>/dev/null || true
+                fi
+              done
+          resources: {requests: {cpu: 10m, memory: 32Mi}}
+      volumes:
+        - {name: models, hostPath: {path: /opt/dlami/nvme/models, type: DirectoryOrCreate}}
+        - {name: script, configMap: {name: permute-script}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: llm}
+spec:
+  type: NodePort
+  selector: {app: llm}
+  ports: [{port: 8080, targetPort: 8080, nodePort: 30080}]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: llm-idle}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: llm-idle}
+rules:
+  - {apiGroups: [apps], resources: [deployments], resourceNames: [llm, pulse], verbs: [get]}
+  - {apiGroups: [apps], resources: [deployments/scale], resourceNames: [llm, pulse], verbs: [get, patch, update]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: llm-idle}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: llm-idle}
+subjects: [{kind: ServiceAccount, name: llm-idle}]

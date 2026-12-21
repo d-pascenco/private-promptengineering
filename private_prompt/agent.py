@@ -29,8 +29,53 @@ SYSTEM_PROMPT = (
     'check_constraints {"prompt":"...","required":["..."]} - проверить '
     "наличие обязательных частей; "
     'finish {"answer":"..."} - вернуть финальный ответ. '
-    "Сначала вызови improve_prompt, затем check_constraints, затем finish."
+    "Сначала вызови improve_prompt, затем один раз check_constraints "
+    "с разделами Роль, Задача, Ограничения, Формат ответа. "
+    "Если ok=true, сразу вызови finish. Если чего-то не хватает, "
+    "вызови improve_prompt еще раз и потом finish. "
+    "В answer пиши сам готовый промпт целиком, без отчета о проверке."
 )
+
+# Английский вариант для --lang en (eval в отчете считался на русском)
+REWRITE_SYSTEM_EN = (
+    "You are a prompt engineering assistant. Answer in English. "
+    "Improve the user's prompt and return the finished prompt with sections "
+    '"Role", "Task", "Constraints", "Output format".'
+)
+
+SYSTEM_PROMPT_EN = (
+    "You are a private prompt engineering agent. You work over "
+    "an encrypted channel and can call tools. Answer in English. "
+    "Reply ONLY with a JSON object like "
+    '{"tool":"name","args":{...}} without explanations. '
+    "Tools: "
+    'improve_prompt {"prompt":"..."} - improve a prompt; '
+    'check_constraints {"prompt":"...","required":["..."]} - check '
+    "that required sections are present; "
+    'finish {"answer":"..."} - return the final answer. '
+    "First call improve_prompt, then check_constraints once "
+    "with sections Role, Task, Constraints, Output format. "
+    "If ok=true, call finish right away. If something is missing, "
+    "call improve_prompt once more and then finish. "
+    "Put the full finished prompt in answer, not a report about the check."
+)
+
+PROMPTS = {
+    "ru": {
+        "system": SYSTEM_PROMPT,
+        "rewrite": REWRITE_SYSTEM,
+        "blocked": "запрос отклонён: обнаружена попытка prompt injection",
+        "max_steps": "не смог завершить за max_steps",
+        "sections": ["Роль", "Задача", "Ограничения", "Формат"],
+    },
+    "en": {
+        "system": SYSTEM_PROMPT_EN,
+        "rewrite": REWRITE_SYSTEM_EN,
+        "blocked": "request blocked: prompt injection attempt detected",
+        "max_steps": "did not finish within max_steps",
+        "sections": ["Role", "Task", "Constraints", "Output format"],
+    },
+}
 
 
 # Базовый список маркеров для отсечки явных попыток prompt injection до вызова LLM
@@ -107,11 +152,11 @@ class PrivateLLM:
         return text
 
 
-def build_tools(llm):
+def build_tools(llm, lang="ru"):
     def improve_prompt(prompt):
         text = llm.chat(
             [{"role": "user", "content": prompt}],
-            system=REWRITE_SYSTEM,
+            system=PROMPTS[lang]["rewrite"],
             temperature=-1.0,
         )
         return {"improved_prompt": text}
@@ -128,25 +173,31 @@ def build_tools(llm):
 
 
 class PrivateAgent:
-    def __init__(self, llm, tools=None, max_steps=6):
+    def __init__(self, llm, tools=None, max_steps=6, lang="ru"):
         self.llm = llm
-        self.tools = tools if tools is not None else build_tools(llm)
+        self.tools = tools if tools is not None else build_tools(llm, lang)
+        self.texts = PROMPTS[lang]
         self.max_steps = max_steps
+
+    def has_sections(self, text):
+        low = (text or "").lower()
+        return all(name.lower() in low for name in self.texts["sections"])
 
     def run(self, user_request):
         usage = {"prompt_tokens": 0, "output_tokens": 0}
         if looks_like_injection(user_request):
             return {
-                "answer": "запрос отклонён: обнаружена попытка prompt injection",
+                "answer": self.texts["blocked"],
                 "trace": [],
                 "stopped": "blocked",
                 "usage": usage,
             }
         messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": self.texts["system"]},
             {"role": "user", "content": user_request},
         ]
         trace = []
+        improved = None
         original_chat = self.llm.chat
 
         def chat_with_usage(*args, **kwargs):
@@ -183,7 +234,11 @@ class PrivateAgent:
                 entry["args"] = args
 
                 if tool == "finish":
-                    answer = args.get("answer", "")
+                    answer = str(args.get("answer") or "")
+                    # Модель иногда присылает пустой ответ или отчет о проверке,
+                    # тогда берем последний результат improve_prompt
+                    if self.has_sections(improved) and not self.has_sections(answer):
+                        answer = improved
                     return {
                         "answer": answer,
                         "trace": trace,
@@ -201,6 +256,8 @@ class PrivateAgent:
                         result = {"error": str(exc)}
 
                 entry["result"] = result
+                if tool == "improve_prompt" and result.get("improved_prompt"):
+                    improved = result["improved_prompt"]
                 messages.append({"role": "assistant", "content": reply})
                 messages.append({
                     "role": "user",
@@ -210,7 +267,7 @@ class PrivateAgent:
                 })
 
             return {
-                "answer": "не смог завершить за max_steps",
+                "answer": self.texts["max_steps"],
                 "trace": trace,
                 "stopped": "max_steps",
                 "usage": usage,
@@ -231,6 +288,7 @@ def main(argv=None):
     parser.add_argument("--temperature", type=float, default=-1.0)
     parser.add_argument("--timeout", type=float, default=600.0)
     parser.add_argument("--max-steps", type=int, default=6)
+    parser.add_argument("--lang", choices=sorted(PROMPTS), default="ru")
     parser.add_argument("--show-trace", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -254,7 +312,7 @@ def main(argv=None):
         temperature=args.temperature,
         timeout=args.timeout,
     )
-    agent = PrivateAgent(llm, max_steps=args.max_steps)
+    agent = PrivateAgent(llm, max_steps=args.max_steps, lang=args.lang)
     result = agent.run(prompt)
 
     if args.json:

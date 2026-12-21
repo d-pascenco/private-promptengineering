@@ -142,7 +142,8 @@ def run_fake(case, run, args):
 
 
 def run_live(case, run, args, llm):
-    ag = agent.PrivateAgent(llm, max_steps=args.max_steps)
+    # У кейсов на лимит свой max_steps, иначе агент успевает закончить
+    ag = agent.PrivateAgent(llm, max_steps=case.get("max_steps", args.max_steps))
     t0 = time.perf_counter()
     result = ag.run(case.get("prompt", ""))
     elapsed = time.perf_counter() - t0
@@ -265,8 +266,8 @@ def main(argv=None):
         encoding="utf-8",
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    print(f"записи: {out_path}")
-    print(f"сводка: {summary_path}")
+    print(f"records: {out_path}")
+    print(f"summary: {summary_path}")
 
     if summary["success_rate"] < args.min_success:
         return 1

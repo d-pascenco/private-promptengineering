@@ -22,11 +22,11 @@ KUBECONFIG=$HOME/.kube/spot-llm.yaml; export KUBECONFIG
 STACK=spot-llm
 
 k() { kubectl "$@"; }
-need() { command -v "$1" >/dev/null || { echo "нет $1: $2" >&2; exit 1; }; }
+need() { command -v "$1" >/dev/null || { echo "$1 not found: $2" >&2; exit 1; }; }
 
 k3s_running() { systemctl is-active -q k3s; }
 gpu_key() { k get secret llm-api-key -o jsonpath='{.data.key}' | base64 -d; }
-start_k3s() { k3s_running || { echo "запускаю k3s..."; sudo systemctl start k3s; }; until k get nodes >/dev/null 2>&1; do sleep 2; done; }
+start_k3s() { k3s_running || { echo "starting k3s"; sudo systemctl start k3s; }; until k get nodes >/dev/null 2>&1; do sleep 2; done; }
 
 ssm_put() { aws ssm put-parameter --region "$1" --overwrite --type SecureString --name "/spot-llm/$2" --value "$3" >/dev/null; }
 ssm_get() { aws ssm get-parameter --region "$HOME_REGION" --with-decryption --name "/spot-llm/$1" --query Parameter.Value --output text; }
@@ -64,9 +64,9 @@ try_region() {
   use_region "$r"; last=$(last_activity "$r")
   until node_ready; do
     st=$(asg_q "$r" 'Instances[0].[InstanceType,LifecycleState]'); act=$(last_activity "$r")
-    printf '\r  %s: %s        ' "$r" "${st/None/жду спот}"
+    printf '\r  %s: %s        ' "$r" "${st/None/waiting for spot}"
     if [ "${st:-None}" = None ] && { [ $SECONDS -ge $end ] || { [ "$act" != "$last" ] && [[ $act == *Failed ]]; }; }; then
-      echo; echo "  $r: спота нет -> следующий регион"; return 1
+      echo; echo "  $r: no spot capacity, trying next region"; return 1
     fi
     sleep 10
   done
@@ -122,21 +122,25 @@ info() {
       Name=instance-state-name,Values=pending,running --query 'Reservations[].Instances[].[InstanceType,Placement.AvailabilityZone]' --output text 2>/dev/null) " || true
   done
   fun=$(tailscale funnel status 2>/dev/null | grep -o 'https://[^ ]*' | head -1) || true
+  # модель и контекст берем из запущенного deployment: его могли применить не из config.env
+  local dep m c; dep=$(k get deploy llm -o json 2>/dev/null) || true
+  m=$(jq -r '[.spec.template.spec.initContainers[]?.env[]?.value // empty | select(endswith(".gguf"))][0] // empty | split("/")[-1]' <<<"${dep:-{\}}" 2>/dev/null) || true
+  c=$(jq -r '.spec.template.spec.containers[] | select(.name=="llama").args | index("-c") as $i | if $i then .[$i+1] else empty end' <<<"${dep:-{\}}" 2>/dev/null) || true
+  [[ "$c" == '$('* ]] && c=
   cat <<INFO
 
-=== spot-llm ===
-нода:        ${node:-нет}   (gpu price - цены; гаснет сама через $IDLE_MINUTES мин без запросов)
-модель:      $MODEL_FILE, ctx $CTX
-чат (веб):   http://127.0.0.1:30080   с телефона: http://$ts:30080${fun:+   публично: $fun}
-API:         http://127.0.0.1:30080/v1   ключ: gpu key
-мониторинг:  ${pulse:-Pulse не настроен}   (нода, GPU, слоты, ток/с)
+node:        ${node:-none}   (shuts down after $IDLE_MINUTES min without requests)
+model:       ${m:-$MODEL_FILE}, ctx ${c:-$CTX}
+web chat:    http://127.0.0.1:30080   phone: http://$ts:30080${fun:+   public: $fun}
+API:         http://127.0.0.1:30080/v1   key: gpu key
+monitoring:  ${pulse:-Pulse is not configured}   (node, GPU, slots, tok/s)
 
-команды:
-  gpu up | down [--now]   поднять / погасить модель, ноду и мониторинг
-  gpu status | logs       ноды и поды / лог llama-server
-  gpu info | key | price  эта справка / ключ API / спот-цены
-  gpu apply               применить правки config.env, k8s/
-  gpu pulse-token         токен агента Pulse (один раз)
+commands:
+  gpu up | down [--now]   start / stop the model, node and monitoring
+  gpu status | logs       nodes and pods / llama-server log
+  gpu info | key | price  this help / API key / spot prices
+  gpu apply               apply changes from config.env, k8s/
+  gpu pulse-token         Pulse agent token (once)
 INFO
 }
 
@@ -176,7 +180,7 @@ EOF
 case ${1:-help} in
 setup)
   need aws "sudo pacman -S aws-cli-v2 && aws configure"
-  need tailscale "установите tailscale"
+  need tailscale "install tailscale"
   aws sts get-caller-identity --query Account --output text >/dev/null
   install_k3s
   sudo systemctl start k3s
@@ -185,16 +189,16 @@ setup)
   sudo install -m 600 -o "$USER" /etc/rancher/k3s/k3s.yaml "$KUBECONFIG"
   start_k3s
 
-  echo "== секреты ноды -> SSM Parameter Store (шифрованные), в остальные регионы копируются"
+  echo "node secrets: SSM Parameter Store (encrypted), copied to other regions"
   read -rsp "Tailscale auth key (reusable + ephemeral, admin -> Settings -> Keys): " ts; echo
   ssm_put "$HOME_REGION" tailscale-authkey "$ts"
   ssm_put "$HOME_REGION" k3s-token "$(sudo cat /var/lib/rancher/k3s/server/node-token)"
   ssm_put "$HOME_REGION" server-ip "$(tailscale ip -4)"
 
-  echo "== AWS по всем регионам: шифрование дисков, CloudFormation (IAM, launch template, ASG, бюджет), секреты"
+  echo "AWS, all regions: disk encryption, CloudFormation (IAM, launch template, ASG, budget), secrets"
   sync_regions
 
-  echo "== ключ autoscaler -> секрет k8s (на экран не выводится)"
+  echo "autoscaler key: k8s secret (not printed)"
   for old in $(aws iam list-access-keys --user-name spot-llm-autoscaler --query 'AccessKeyMetadata[].AccessKeyId' --output text); do
     aws iam delete-access-key --user-name spot-llm-autoscaler --access-key-id "$old"
   done
@@ -202,36 +206,36 @@ setup)
     { read -r id secret; k -n kube-system create secret generic aws-autoscaler --from-literal=AWS_ACCESS_KEY_ID="$id" \
         --from-literal=AWS_SECRET_ACCESS_KEY="$secret" --dry-run=client -o yaml | k apply -f -; }
 
-  read -rsp "HuggingFace token (Enter - без него): " hf; echo
+  read -rsp "HuggingFace token (Enter to skip): " hf; echo
   [ -n "$hf" ] && k create secret generic hf-token --from-literal=token="$hf" --dry-run=client -o yaml | k apply -f -
   k get secret llm-api-key >/dev/null 2>&1 || k create secret generic llm-api-key --from-literal=key="$(openssl rand -hex 24)"
   apply_k8s
   sudo tailscale funnel --bg 30080   # Публичный https://<host>.ts.net - чат спросит ключ (gpu key)
-  echo "готово. ./gpu up - поднять модель"
+  echo "done. Run ./gpu up to start the model"
   ;;
 pulse-token)  # Из панели Pulse: узел -> настройки -> ID и токен агента
-  read -rp "ID узла (server): " sid; read -rsp "токен агента: " tok; echo
+  read -rp "node ID (server): " sid; read -rsp "agent token: " tok; echo
   k create secret generic pulse-agent --from-literal=server="$sid" --from-literal=token="$tok" --dry-run=client -o yaml | k apply -f -
-  k rollout restart ds/pulse-agent >/dev/null 2>&1 || true; echo "сохранено; агент подхватит на спот-ноде" ;;
-key) echo "ключ: $(gpu_key)"; tailscale funnel status | grep -o 'https://[^ ]*' | head -1 ;;
+  k rollout restart ds/pulse-agent >/dev/null 2>&1 || true; echo "saved; the agent on the spot node will pick it up" ;;
+key) echo "key: $(gpu_key)"; tailscale funnel status | grep -o 'https://[^ ]*' | head -1 ;;
 apply) start_k3s; sync_regions; apply_k8s ;;
 up)
   start_k3s
   drop_dead_nodes
   k scale deploy/llm --replicas=1
   monitoring 1
-  echo "арендую спот-ноду и качаю модель (обычно 4-6 мин, если спот есть)..."
+  echo "requesting a spot node"
   # Порядок: регион, где нода уже есть, потом REGIONS; без спот-квоты - пропуск; по кругу, пока не дадут
   order=$(node_region)
   for r in $REGION_LIST; do
-    if quota_ok "$r"; then order+=" $r"; else echo "  $r: спот-квоты G меньше 4 vCPU, пропускаю"; fi
+    if quota_ok "$r"; then order+=" $r"; else echo "  $r: spot quota for G instances is below 4 vCPU, skipping"; fi
   done
   order=$(printf '%s\n' $order | awk '!s[$0]++')
-  [ -n "$order" ] || { echo "ни в одном регионе нет спот-квоты"; exit 1; }
+  [ -n "$order" ] || { echo "no spot quota in any region"; exit 1; }
   until node_ready; do for r in $order; do try_region "$r" && break; done; done
-  echo "нода в кластере, жду модель..."
+  echo "node joined the cluster, waiting for the model"
   k rollout status deploy/llm --timeout=30m
-  k rollout status deploy/pulse --timeout=5m >/dev/null 2>&1 || echo "  Pulse ещё поднимается"
+  k rollout status deploy/pulse --timeout=5m >/dev/null 2>&1 || echo "  Pulse is still starting"
   info
   ;;
 info) info ;;
@@ -240,13 +244,13 @@ down)
   monitoring 0
   if [ "${2:-}" = --now ]; then
     for r in $(all_regions); do asg_zero "$r"; done
-    echo "нода удаляется сейчас"
-  else echo "модель погашена; autoscaler удалит ноду через ~5 мин (./gpu down --now - сразу)"; fi
+    echo "terminating the node now"
+  else echo "model stopped; autoscaler will remove the node in about 5 min (./gpu down --now for immediate)"; fi
   ;;
 status)
-  k get nodes -o wide 2>/dev/null || echo "k3s не запущен"
+  k get nodes -o wide 2>/dev/null || echo "k3s is not running"
   k get pods -o wide 2>/dev/null || true
-  echo "autoscaler: регион $(ca_region)"
+  echo "autoscaler: region $(ca_region)"
   for r in $(all_regions); do
     echo "$r: desired $(asg_q "$r" DesiredCapacity)  $(asg_q "$r" 'Instances[].[InstanceId,InstanceType,AvailabilityZone,LifecycleState]')"
   done
@@ -268,7 +272,7 @@ destroy)
     aws cloudformation wait stack-delete-complete --region "$r" --stack-name $STACK
     aws ssm delete-parameters --region "$r" --names /spot-llm/tailscale-authkey /spot-llm/k3s-token /spot-llm/server-ip /spot-llm/k3s-version >/dev/null
   done
-  echo "в AWS ничего не осталось. Локальный k3s: sudo /usr/local/bin/k3s-uninstall.sh"
+  echo "nothing left in AWS. Local k3s: sudo /usr/local/bin/k3s-uninstall.sh"
   ;;
 *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac

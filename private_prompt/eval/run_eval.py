@@ -243,8 +243,8 @@ def main(argv=None):
         encoding="utf-8",
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    print(f"записи: {out_path}")
-    print(f"сводка: {summary_path}")
+    print(f"records: {out_path}")
+    print(f"summary: {summary_path}")
 
     if summary["success_rate"] < args.min_success:
         return 1

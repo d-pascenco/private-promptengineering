@@ -19,6 +19,10 @@ from .settings import Settings
 
 
 logger = logging.getLogger("private_prompt")
+# uvicorn настраивает только свои логгеры, без этого INFO никуда не выводится
+if not logger.handlers:
+    logger.addHandler(logging.StreamHandler())
+logger.setLevel(logging.INFO)
 
 
 class AskRequest(BaseModel):
@@ -64,7 +68,7 @@ def create_app(backend=None, settings=None):
     def ask(req: AskRequest, request: Request):
         request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
         if not req.prompt.strip():
-            raise HTTPException(status_code=422, detail="пустой prompt")
+            raise HTTPException(status_code=422, detail="empty prompt")
 
         started = time.perf_counter()
         try:
