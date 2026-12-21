@@ -2,7 +2,7 @@
 
 Проект по приватному инференсу локальной LLM через перестановку token id: клиент, агент с инструментами, eval, анализ атак и полный MLOps-пайплайн.
 
-Работает на своей локальной модели без платных облачных API. Для быстрой локальной проверки без видеокарты используется маленькая Qwen2.5-0.5B, а полноценные live-прогоны я делал на спотовой GPU-ноде в AWS из корня репозитория.
+Работает на своей локальной модели без платных облачных API. Для быстрой проверки без видеокарты используется маленькая Qwen2.5-0.5B, а живые прогоны я делал на спотовой GPU-ноде в AWS из корня репозитория.
 
 ## В чем идея
 
@@ -40,15 +40,15 @@
 - `app/` - FastAPI-сервис (`POST /ask`, `GET /health`, `GET /version`).
 - `pipeline/` - шаги `prepare -> evaluate -> validate -> publish` и логирование в MLflow.
 - `dags/private_prompt_dag.py` - Airflow DAG над теми же шагами.
-- `tests/` - 34 автотеста (перестановка, клиент, eval, агент, атаки, API, pipeline, DAG, MLflow).
+- `tests/` - 37 автотестов (перестановка, клиент, eval, агент, атаки, API, pipeline, DAG, MLflow).
 - `artifacts/live/`, `artifacts/airflow_live/` - сохраненные результаты live-прогона и Airflow.
 
-Остальная документация разнесена по темам, чтобы не перегружать README:
+Остальные подробности вынес в отдельные файлы:
 - [REPORT.md](REPORT.md) - отчет по результатам, метрикам и разбор ошибок агента.
-- [PIPELINE.md](PIPELINE.md) - подробная инструкция по сервису, Docker, pipeline, MLflow, Airflow и CI.
+- [PIPELINE.md](PIPELINE.md) - запуск сервиса, Docker, pipeline, MLflow, Airflow и CI.
 - [DEPLOY.md](DEPLOY.md) - способы деплоя `permuted.gguf` на спот-ноду, частые сбои и откат.
 - [SECURITY.md](SECURITY.md) - модель угроз, атаки и цифры по ним.
-- [project_passport.md](project_passport.md) - сводный паспорт проекта.
+- [project_passport.md](project_passport.md) - паспорт проекта.
 
 ## Установка
 
@@ -108,7 +108,7 @@ python permute_gguf.py \
   --key-dir keys
 ```
 
-Переставляются только обычные токены (`token_type == 1`), файлы `keys/` и `*.gguf` в `.gitignore`. Для 24-ГБ варианта (Q4_K) я передавал тот же `--seed`, чтобы собрать `permuted.gguf` прямо на ноде без перегонки 20+ ГБ по Tailscale.
+Переставляются только обычные токены (`token_type == 1`), файлы `keys/` и `*.gguf` в `.gitignore`. Для 24-ГБ варианта (Q4_K) `permuted.gguf` можно собрать прямо на ноде тем же seed, чтобы не гнать 20+ ГБ по Tailscale. Так я делал на live-прогонах, но seed тогда оказывается на ноде - подробнее в [DEPLOY.md](DEPLOY.md) (раздел 4) и [SECURITY.md](SECURITY.md).
 
 ## Клиент и агент
 
@@ -138,6 +138,8 @@ python agent.py --key-dir keys --api-key-file api_key.txt --show-trace \
 
 Перед вызовом модели срабатывает базовая проверка `looks_like_injection` - при срабатывании агент сразу возвращает `stopped="blocked"`.
 
+С флагом `--lang en` агент отвечает на английском (в этом режиме записаны гифки ниже), eval в отчете считался на русском.
+
 ## Eval и основные результаты
 
 Запуск общего eval (20 кейсов по 3 прогона) и eval агента:
@@ -147,13 +149,14 @@ python eval/run_eval.py --mode baseline --base-url http://127.0.0.1:30081 --api-
 python eval/run_eval.py --mode cipher --key-dir keys --api-key-file api_key.txt
 
 python eval/run_agent_eval.py --backend fake --runs 3
-python eval/run_agent_eval.py --backend live --key-dir keys --api-key-file api_key.txt --runs 3
+python eval/run_agent_eval.py --backend live --key-dir keys --api-key-file api_key.txt --runs 3 --n-predict 1500
 ```
 
 Коротко по итогам live-прогона 18.12 на Q4_K (`g6.xlarge`, L4 24 ГБ, `enable_thinking=False`):
-- Основной eval: baseline и cipher показали одинаковые 57/60 (0.95) и совпали посимвольно во всех 60/60 записях.
-- Агент live: 15/60 (0.25) - защита от injection сработала 12/12, но на обычных кейсах модель часто упирается в лимит `n_predict=512` и обрезает JSON. Fake-бэкенд для CI дает 20/20.
-- Атаки: сравнение весов восстанавливает `token_embd.weight` на 100% (248320/248320).
+- основной eval: baseline и cipher показали одинаковые 57/60 (0.95) и совпали посимвольно во всех 60/60 записях.
+- агент live: 18.12 вышло 15/60 (0.25) - на `n_predict=512` модель часто обрезала JSON. 21.12 с `--n-predict 1500` стало 26/60 (0.43), а после правок системного промпта и `finish` - 33/60 (0.55). Защита от injection в обоих случаях 12/12. Fake-бэкенд для CI дает 20/20.
+- повторный cipher-eval 21.12 на новой ноде снова дал 57/60 (0.95), падает тот же `task_03`.
+- атаки: сравнение весов восстанавливает `token_embd.weight` на 100% (248320/248320).
 
 Подробные таблицы и разбор конкретных провалов вынесены в [REPORT.md](REPORT.md) и [SECURITY.md](SECURITY.md).
 
@@ -162,7 +165,7 @@ python eval/run_agent_eval.py --backend live --key-dir keys --api-key-file api_k
 Быстрые команды (все детали и переменные окружения описаны в [PIPELINE.md](PIPELINE.md)):
 
 ```bash
-# Тесты (34 штуки, без GPU и ключей)
+# Тесты (37 штук, без GPU и ключей)
 pytest -q
 
 # FastAPI локально
@@ -179,10 +182,38 @@ make pipeline
 
 Workflow CI лежит в `../.github/workflows/private_prompt-ci.yml`: прогоняет `pytest`, quality gate pipeline на фикстурах с порогом 0.8 и Docker smoke (`/health`, `/version`) без GPU и секретов.
 
+## Демо
+
+Записал полный прогон на настоящей спот-ноде 21.12 и порезал на короткие гифки (они ускорены). На этом прогоне `permuted.gguf` собирался прямо на ноде (`k8s/llm-permuted-onnode-24g.yaml`), минусы этого способа расписал в [SECURITY.md](SECURITY.md).
+
+Аренда спот-ноды: в eu-north-1 мест не было, нода поднялась в us-east-2, дальше качается модель.
+![](docs/demo/1_spot_node.gif)
+
+Приватный запрос через клиент: на ноду уходят только переставленные id.
+![](docs/demo/2_private_request.gif)
+
+Агент с инструментами, лимит шагов и заблокированный prompt injection.
+![](docs/demo/3_agent.gif)
+
+Если отправить запрос на ноду в обход клиента - модель отвечает мусором. Потом атаки на перестановку.
+![](docs/demo/4_raw_and_security.gif)
+
+MLflow: сравнение baseline и cipher, артефакты и реестр моделей.
+![](docs/demo/5_mlflow.gif)
+
+Airflow: успешный, повторный и заблокированный quality gate запуск.
+![](docs/demo/6_airflow.gif)
+
+FastAPI: версия, ответ с request_id и ошибка на пустой промпт.
+![](docs/demo/7_fastapi.gif)
+
+Docker smoke, откат на прошлую версию модели и выключение ноды.
+![](docs/demo/8_docker_down.gif)
+
 ## Ограничения
 
-- Перестановка дает только базовую обфускацию (подробный разбор атак в [SECURITY.md](SECURITY.md)).
-- Спецтокены и chat template остаются открытыми.
-- Live-прогон сделан на Q4_K (`g6.xlarge`), тк спот `g6e.xlarge` под Q6_K был недоступен или прерывался.
-- У live-агента на Q4_K низкий процент прохождения (0.25) из-за многословности модели и обрезки JSON на 512 токенах.
-- В репозитории нет реальных ключей, моделей и персональных данных (`keys/`, `*.gguf`, `*.npy`, `.env`, `api_key.txt` в `.gitignore`).
+- перестановка дает только базовую обфускацию (подробный разбор атак в [SECURITY.md](SECURITY.md)).
+- спецтокены и chat template остаются открытыми.
+- live-прогон сделан на Q4_K (`g6.xlarge`), тк спот `g6e.xlarge` под Q6_K был недоступен или прерывался.
+- у live-агента на Q4_K результат пока средний (0.55 после правок) - модель пишет слишком длинные промпты и заваливает лимиты по словам.
+- в репозитории нет реальных ключей, моделей и персональных данных (`keys/`, `*.gguf`, `*.npy`, `.env`, `api_key.txt` в `.gitignore`).

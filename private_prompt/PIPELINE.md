@@ -1,8 +1,8 @@
 # Сервис, pipeline, MLflow, Airflow и CI
 
-В этом файле собрал всю инженерную часть: FastAPI-сервис, Docker, pipeline, MLflow, Airflow и CI. Все можно прогнать на локальном хосте и в CI без GPU, ключей API и скачивания 35B модели - там работают `FakeBackend` и фикстуры.
+Здесь описал запуск сервиса, Docker, pipeline, MLflow, Airflow и CI. Все можно прогнать на локальном хосте и в CI без GPU, ключей API и скачивания 35B модели - там работают `FakeBackend` и фикстуры.
 
-В примерах ниже по умолчанию стоит `Q6_K`, а для live-записей 18.12 я использовал `MODEL_VERSION=Qwen3.6-35B-A3B-Q4_K-permuted` (тк гонял на 24-ГБ `g6.xlarge`).
+В примерах ниже по умолчанию стоит `Q6_K`, а для live-записей 18.12 и 21.12 я использовал `MODEL_VERSION=Qwen3.6-35B-A3B-Q4_K-permuted` (тк гонял на 24-ГБ `g6.xlarge`).
 
 ## 1. FastAPI-сервис
 
@@ -57,9 +57,9 @@ curl -s -X POST http://127.0.0.1:8000/ask \
 ```
 
 Как обрабатываются ошибки и лимиты:
-- Пустой или пробельный `prompt` сразу отбивается с 422, модель не вызывается.
-- Ошибка бэкенда превращается в 502 (`{"detail":{"request_id":...,"error":"ошибка модели"}}`), таймаут - в 504.
-- Лимиты входа: `prompt` до 8000 символов, `system` до 2000, `n_predict` от 1 до 2048, `temperature` от -1 до 2.
+- пустой или пробельный `prompt` сразу отбивается с 422, модель не вызывается.
+- ошибка бэкенда превращается в 502 (`{"detail":{"request_id":...,"error":"ошибка модели"}}`), таймаут - в 504.
+- лимиты входа: `prompt` до 8000 символов, `system` до 2000, `n_predict` от 1 до 2048, `temperature` от -1 до 2.
 - `LLM_MODE=baseline` выключает перестановку (удобно для сравнения), `LLM_MODE=cipher` требует `keys/perm.npy` и `keys/inv_perm.npy`.
 
 ## 2. Docker
@@ -76,7 +76,7 @@ docker run --rm -p 8000:8000 \
 
 ## 3. Pipeline (`prepare -> evaluate -> validate -> publish`)
 
-Код шагов лежит в `pipeline/`, общий запуск - `pipeline/run_pipeline.py`. Запись JSON-артефактов сделана атомарной через временный файл, а `run_id` считается детерминированно от версии, модели, SHA-256 датасета и метрик, так что повторный запуск ничего не ломает.
+Код шагов лежит в `pipeline/`, общий запуск - `pipeline/run_pipeline.py`. JSON-файлы пишутся через временный файл, а `run_id` считается от версии, модели, хеша датасета и метрик, так что повторный запуск ничего не портит.
 
 ### Прогон на фикстурах (как в CI)
 
@@ -179,15 +179,22 @@ export PIPELINE_RECORDS_CIPHER="$PWD/runs/eval_cipher.jsonl"
 airflow dags test private_prompt_pipeline 2026-01-03
 ```
 
-Для настоящего live-запуска из DAG нужно выставить `PIPELINE_LIVE=1` и переменные `LLM_BASE_URL_BASELINE`, `LLM_BASE_URL_CIPHER`, `LLM_API_KEY`, `LLM_KEY_DIR`, `LLM_TOKENIZER`. Если файл DAG копировать, а не линковать, стоит задать `PRIVATE_PROMPT_ROOT=$PWD`.
+Через живой Airflow (`airflow standalone`) то же самое удобнее делать `trigger`-ом. Пути можно подменить прямо при запуске через `--conf` (относительные считаются от корня `private_prompt`), так я проверял заблокированный запуск:
+
+```bash
+airflow dags trigger private_prompt_pipeline --run-id blocked \
+  --conf '{"out_dir": "artifacts/airflow_blocked", "records_cipher": "tests/fixtures/eval_cipher_blocked.jsonl"}'
+```
+
+Для настоящего live-запуска из DAG нужно выставить `PIPELINE_LIVE=1` и переменные `LLM_BASE_URL_BASELINE`, `LLM_BASE_URL_CIPHER`, `LLM_API_KEY`, `LLM_KEY_DIR`, `LLM_TOKENIZER`. При копировании файла DAG (без симлинка) стоит задать `PRIVATE_PROMPT_ROOT=$PWD`.
 
 ## 6. CI и тесты
 
-В корне репозитория лежит `.github/workflows/private_prompt-ci.yml`. На push и PR в `private_prompt/` он ставит `requirements-service.txt`, гоняет `pytest -q` (34 теста), запускает smoke pipeline на фикстурах с порогом 0.8 и собирает Docker-образ с проверкой `/health` и `/version`. Ни ключи, ни GPU для CI не требуются.
+В корне репозитория лежит `.github/workflows/private_prompt-ci.yml`. На push и PR в `private_prompt/` он ставит `requirements-service.txt`, гоняет `pytest -q` (37 тестов), запускает smoke pipeline на фикстурах с порогом 0.8 и собирает Docker-образ с проверкой `/health` и `/version`. Ни ключи, ни GPU для CI не требуются.
 
 ## 7. Мониторинг и откат
 
-- На каждый запрос `/ask` сервис пишет JSON-лог: `request_id`, `status`, `elapsed`, `model_version`, `prompt_tokens`, `output_tokens` (при ошибке - `request_id`, статус и обрезанный до 300 символов текст).
-- Логи самого `llama-server` смотрю через `../gpu logs`, а idle-сайдкар гасит под после `IDLE_MINUTES` без активности.
-- Повод для отката: просадка `success_rate` ниже 0.8, рост ошибок 502/504 или расхождение ответов cipher с baseline на greedy.
-- Сам откат: вернуть прежние `MODEL_VERSION`/`SERVICE_VERSION` в `.env`, откатить тег Docker-образа или манифест в `k8s/`, после чего заново прогнать smoke и eval.
+- на каждый запрос `/ask` сервис пишет JSON-лог: `request_id`, `status`, `elapsed`, `model_version`, `prompt_tokens`, `output_tokens` (при ошибке - `request_id`, статус и обрезанный до 300 символов текст).
+- логи самого `llama-server` смотрю через `../gpu logs`, а idle-сайдкар гасит под после `IDLE_MINUTES` без активности.
+- повод для отката: просадка `success_rate` ниже 0.8, рост ошибок 502/504 или расхождение ответов cipher с baseline на greedy.
+- сам откат: вернуть прежние `MODEL_VERSION`/`SERVICE_VERSION` в `.env`, откатить тег Docker-образа или манифест в `k8s/`, после чего заново прогнать smoke и eval.
